@@ -1,0 +1,367 @@
+{
+  "name": "Lead Intake Pipeline",
+  "nodes": [
+    {
+      "id": "sticky-overview",
+      "name": "Pipeline overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-200, -400],
+      "parameters": {
+        "content": "## Lead Intake Pipeline\n\nThree sources → unified schema → dedup against CRM → score → route.\n\n**Sources:** web form (webhook), shared Gmail inbox, WhatsApp Business\n\n**Scoring:** company size (0–50) + industry fit (0–50). Urgency keywords in message body promote warm→hot.\n\n**Routing thresholds:** hot ≥70 · warm 40–69 · cold <40\n\n**All external systems are stubbed.** Swap stub Code nodes for Gmail, WhatsApp Business, Google Calendar, Sheets nodes when credentials are available.",
+        "height": 280,
+        "width": 340,
+        "color": 7
+      }
+    },
+    {
+      "id": "sticky-scoring",
+      "name": "Scoring model",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [900, -380],
+      "parameters": {
+        "content": "## Scoring model\n\n**Size (0–50)**\nenterprise 1000+: 50\nmid-market 200–999: 35\nsmb 50–199: 20\nstartup <50: 10\nunknown: 5\n\n**Industry (0–50)**\nfinance: 50 · technology: 45\nhealthcare: 40 · retail: 30\neducation: 20 · other: 15\n\nUrgency terms in message body (urgent / asap / this week / immediately / end of quarter) promote warm→hot after scoring.",
+        "height": 260,
+        "width": 260,
+        "color": 3
+      }
+    },
+    {
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 160],
+      "parameters": {}
+    },
+    {
+      "id": "webhook-trigger",
+      "name": "Form intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, -100],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "lead-intake-webhook"
+    },
+    {
+      "id": "stub-gmail",
+      "name": "Gmail stub",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 80],
+      "parameters": {
+        "jsCode": "const items = [\n  {\n    source: 'gmail',\n    raw: {\n      from: 'sarah.thompson@meridianbank.com',\n      subject: 'Interested in your enterprise solutions',\n      body: 'Hi, I\\'m Sarah Thompson, VP of Operations at Meridian Bank. We have around 2,400 employees and are actively evaluating vendors. Could we schedule a call?',\n      receivedAt: new Date().toISOString()\n    }\n  },\n  {\n    source: 'gmail',\n    raw: {\n      from: 'dev@tinystartup.io',\n      subject: 'Quick question',\n      body: 'Hey, curious about pricing. We are a small startup, 8 people. Just exploring options.',\n      receivedAt: new Date().toISOString()\n    }\n  }\n];\n\nreturn items.map(e => ({ json: e }));"
+      }
+    },
+    {
+      "id": "stub-whatsapp",
+      "name": "WhatsApp stub",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 260],
+      "parameters": {
+        "jsCode": "const items = [\n  {\n    source: 'whatsapp',\n    raw: {\n      from: '+1-555-0192',\n      name: 'James Okafor',\n      message: 'Hello, I work at NovaTech Solutions, about 350 staff, in the technology sector. We need procurement software urgently. Can someone call me?',\n      receivedAt: new Date().toISOString()\n    }\n  },\n  {\n    source: 'whatsapp',\n    raw: {\n      from: '+44-7700-900123',\n      name: 'Priya Sharma',\n      message: 'Hi! Saw your ad. I run a small education consultancy, 12 people. Just wanted more info.',\n      receivedAt: new Date().toISOString()\n    }\n  }\n];\n\nreturn items.map(m => ({ json: m }));"
+      }
+    },
+    {
+      "id": "normalize-leads",
+      "name": "Normalise to lead schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 80],
+      "parameters": {
+        "jsCode": "const item = $input.item.json;\nconst source = item.source || 'web_form';\n\nconst INDUSTRY_PATTERNS = [\n  { pattern: /bank|finance|financial|invest/, label: 'finance' },\n  { pattern: /tech|software|saas|cloud|dev/,  label: 'technology' },\n  { pattern: /health|medical|clinic|pharma/,  label: 'healthcare' },\n  { pattern: /retail|shop|ecommerce|store/,   label: 'retail' },\n  { pattern: /educat|school|university|learn/, label: 'education' }\n];\n\nfunction detectIndustry(text) {\n  const t = text.toLowerCase();\n  return (INDUSTRY_PATTERNS.find(r => r.pattern.test(t)) || { label: 'other' }).label;\n}\n\nfunction sizeToLabel(n) {\n  if (n >= 1000) return 'enterprise';\n  if (n >= 200)  return 'mid-market';\n  if (n >= 50)   return 'smb';\n  if (n > 0)     return 'startup';\n  return 'unknown';\n}\n\nconst out = {\n  leadId:           `L-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substr(2,4).toUpperCase()}`,\n  source,\n  receivedAt:       new Date().toISOString(),\n  firstName:        '',\n  lastName:         '',\n  email:            '',\n  phone:            '',\n  company:          '',\n  companySize:      0,\n  companySizeLabel: 'unknown',\n  industry:         '',\n  message:          '',\n  parseWarnings:    []\n};\n\ntry {\n  if (source === 'web_form') {\n    const b = item.body || item;\n    out.firstName   = (b.firstName   || b.first_name   || '').toString().trim();\n    out.lastName    = (b.lastName    || b.last_name    || '').toString().trim();\n    out.email       = (b.email       || '').toString().trim().toLowerCase();\n    out.phone       = (b.phone       || '').toString().trim();\n    out.company     = (b.company     || b.companyName  || '').toString().trim();\n    out.companySize = parseInt(b.companySize || b.company_size || 0);\n    out.industry    = (b.industry    || '').toString().trim().toLowerCase() || detectIndustry(b.message || '');\n    out.message     = (b.message     || b.notes        || '').toString().trim();\n\n  } else if (source === 'gmail') {\n    const raw  = item.raw || {};\n    const from = (raw.from || '').match(/^(?:(.+?)\\s+)?<?([\\w.+%-]+@[\\w.-]+\\.[a-z]{2,})>?$/i);\n    if (from) {\n      const parts    = (from[1] || '').replace(/[\"']/g, '').trim().split(' ');\n      out.firstName  = parts[0] || '';\n      out.lastName   = parts.slice(1).join(' ');\n      out.email      = from[2].toLowerCase();\n    }\n    const domain     = out.email.split('@')[1] || '';\n    out.company      = domain.replace(/\\.(com|io|co|org|net).*/, '').replace(/-/g, ' ');\n    const bodyText   = raw.body || raw.subject || '';\n    const sizeMatch  = bodyText.match(/(\\d[,\\d]*)\\s*(?:employees?|staff|people|team members?)/i);\n    if (sizeMatch) out.companySize = parseInt(sizeMatch[1].replace(/,/g, ''));\n    out.industry     = detectIndustry(bodyText);\n    out.message      = bodyText;\n\n  } else if (source === 'whatsapp') {\n    const raw       = item.raw || {};\n    const parts     = (raw.name || '').split(' ');\n    out.firstName   = parts[0] || '';\n    out.lastName    = parts.slice(1).join(' ');\n    out.phone       = raw.from || '';\n    const msg       = raw.message || '';\n    const sizeMatch = msg.match(/(\\d[,\\d]*)\\s*(?:employees?|staff|people|team members?)/i);\n    if (sizeMatch) out.companySize = parseInt(sizeMatch[1].replace(/,/g, ''));\n    const coMatch   = msg.match(/(?:at|@)\\s+([A-Z][\\w\\s]+?)(?:,|\\.|\\s{2}|$)/i);\n    if (coMatch) out.company = coMatch[1].trim();\n    out.industry    = detectIndustry(msg);\n    out.message     = msg;\n  }\n\n} catch (err) {\n  out.parseWarnings.push(`parse_error: ${err.message}`);\n}\n\nif (!out.email && !out.phone) out.parseWarnings.push('no_contact_method');\nif (!out.firstName) { out.firstName = 'Unknown'; out.parseWarnings.push('first_name_missing'); }\nif (!out.company)   { out.company   = 'Unknown'; out.parseWarnings.push('company_missing'); }\n\nout.companySizeLabel = sizeToLabel(out.companySize);\nif (out.companySizeLabel === 'unknown') out.parseWarnings.push('company_size_unknown');\n\nreturn { json: out };"
+      }
+    },
+    {
+      "id": "gate-contact-method",
+      "name": "Requires contact method",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [940, 80],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "has-contact",
+              "leftValue": "={{ $json.email !== '' || $json.phone !== '' }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equal" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dead-letter",
+      "name": "Dead letter queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 280],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nreturn {\n  json: {\n    queuedAt:      new Date().toISOString(),\n    leadId:        lead.leadId,\n    source:        lead.source,\n    reason:        'no_contact_method',\n    parseWarnings: lead.parseWarnings,\n    payload:       JSON.stringify(lead).slice(0, 1000),\n    resolution:    'manual_review'\n  }\n};"
+      }
+    },
+    {
+      "id": "crm-lookup",
+      "name": "CRM dedup check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 80],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nconst crm = [\n  { email: 'john.doe@acmecorp.com',              company: 'acme corp',     status: 'client' },\n  { email: 'jane@globaltrade.io',                 company: 'global trade',  status: 'client' },\n  { email: 'sarah.thompson@meridianbank.com',     company: 'meridian bank', status: 'lead',   leadId: 'L-EXISTING-001' },\n  { email: 'contact@techvision.co',               company: 'techvision',    status: 'client' },\n  { email: 'info@startupxyz.io',                  company: 'startup xyz',   status: 'drip' }\n];\n\nconst emailNorm   = (lead.email   || '').toLowerCase().trim();\nconst companyNorm = (lead.company || '').toLowerCase().trim();\n\nconst byEmail   = crm.find(r => r.email === emailNorm);\nconst byCompany = !byEmail && companyNorm.length > 3\n  ? crm.find(r => r.company.includes(companyNorm) || companyNorm.includes(r.company))\n  : null;\n\nconst match = byEmail || byCompany;\n\nif (match) {\n  return { json: {\n    ...lead,\n    isDuplicate:    true,\n    dupMatchedOn:   byEmail ? 'email' : 'company',\n    existingStatus: match.status,\n    existingLeadId: match.leadId || null\n  }};\n}\n\nreturn { json: { ...lead, isDuplicate: false } };"
+      }
+    },
+    {
+      "id": "gate-duplicate",
+      "name": "New lead only",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1380, 80],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "dup-check",
+              "leftValue": "={{ $json.isDuplicate }}",
+              "rightValue": false,
+              "operator": { "type": "boolean", "operation": "equal" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-duplicate",
+      "name": "Log dup skip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 280],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nreturn {\n  json: {\n    skippedAt:      new Date().toISOString(),\n    leadId:         lead.leadId,\n    source:         lead.source,\n    matchedOn:      lead.dupMatchedOn,\n    existingStatus: lead.existingStatus,\n    existingLeadId: lead.existingLeadId\n  }\n};"
+      }
+    },
+    {
+      "id": "score-and-categorise",
+      "name": "Score and categorise",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 80],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nconst SIZE_SCORE     = { enterprise: 50, 'mid-market': 35, smb: 20, startup: 10, unknown: 5 };\nconst INDUSTRY_SCORE = { finance: 50, technology: 45, healthcare: 40, retail: 30, education: 20, other: 15 };\nconst URGENCY        = /urgently|urgent|asap|immediately|this week|end of quarter/i;\n\nconst sizeScore     = SIZE_SCORE[lead.companySizeLabel]  ?? SIZE_SCORE.unknown;\nconst industryScore = INDUSTRY_SCORE[lead.industry]      ?? INDUSTRY_SCORE.other;\nconst totalScore    = sizeScore + industryScore;\n\nlet category = totalScore >= 70 ? 'hot' : totalScore >= 40 ? 'warm' : 'cold';\nif (category === 'warm' && URGENCY.test(lead.message)) category = 'hot';\n\nreturn {\n  json: {\n    ...lead,\n    score: { size: sizeScore, industry: industryScore, total: totalScore },\n    category\n  }\n};"
+      }
+    },
+    {
+      "id": "route-category",
+      "name": "Route by score",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1820, 80],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [{ "id": "r-hot",  "leftValue": "={{ $json.category }}", "rightValue": "hot",  "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true, "outputKey": "hot"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [{ "id": "r-warm", "leftValue": "={{ $json.category }}", "rightValue": "warm", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true, "outputKey": "warm"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [{ "id": "r-cold", "leftValue": "={{ $json.category }}", "rightValue": "cold", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true, "outputKey": "cold"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "action-hot",
+      "name": "Book discovery call",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2060, -120],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nconst slot = new Date();\nslot.setDate(slot.getDate() + 1);\nwhile (slot.getDay() === 0 || slot.getDay() === 6) slot.setDate(slot.getDate() + 1);\nslot.setHours(10, 0, 0, 0);\n\nconst eventId = `CAL-${lead.leadId}`;\n\nreturn {\n  json: {\n    leadId: lead.leadId,\n    action: 'calendar_booked',\n    event: {\n      id:           eventId,\n      title:        `Discovery: ${lead.firstName} ${lead.lastName} / ${lead.company}`,\n      attendee:     lead.email || lead.phone,\n      scheduledAt:  slot.toISOString(),\n      durationMins: 30,\n      joinUrl:      `https://meet.example.com/${eventId}`,\n      assignedTo:   'sales@example.com'\n    },\n    confirmation: {\n      to:      lead.email,\n      subject: `Your call is confirmed — ${slot.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}`,\n      body:    `Hi ${lead.firstName},\\n\\n30-minute call confirmed for ${slot.toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}.\\n\\nJoin: https://meet.example.com/${eventId}\\n\\nSales team`\n    },\n    completedAt: new Date().toISOString()\n  }\n};"
+      }
+    },
+    {
+      "id": "action-warm",
+      "name": "Send brochure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2060, 80],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nconst BROCHURES = {\n  finance:    'https://assets.example.com/decks/financial-services.pdf',\n  technology: 'https://assets.example.com/decks/technology.pdf',\n  healthcare: 'https://assets.example.com/decks/healthcare.pdf',\n  retail:     'https://assets.example.com/decks/retail.pdf',\n  education:  'https://assets.example.com/decks/education.pdf',\n  other:      'https://assets.example.com/decks/general.pdf'\n};\n\nconst deckUrl    = BROCHURES[lead.industry] || BROCHURES.other;\nconst followUpAt = new Date(Date.now() + 7 * 86400000).toISOString();\n\nreturn {\n  json: {\n    leadId: lead.leadId,\n    action: 'brochure_sent',\n    email: {\n      to:         lead.email,\n      cc:         'sales@example.com',\n      subject:    `Resources for ${lead.company}`,\n      body:       `Hi ${lead.firstName},\\n\\nHere is the deck most relevant to ${lead.industry} teams: ${deckUrl}\\n\\nHappy to answer questions — reply here or book time: https://cal.example.com/sales/30min\\n\\nSales team`,\n      deckUrl,\n      trackingId: `BRO-${lead.leadId}`\n    },\n    followUp:    { scheduledAt: followUpAt, template: 'warm_d7' },\n    completedAt: new Date().toISOString()\n  }\n};"
+      }
+    },
+    {
+      "id": "action-cold",
+      "name": "Enrol in drip sequence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2060, 280],
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\n\nconst SEQUENCES = {\n  finance:    { id: 'seq_finance_90d',    days: [1,7,14,30,60,90] },\n  technology: { id: 'seq_tech_90d',       days: [1,7,14,30,60,90] },\n  healthcare: { id: 'seq_health_90d',     days: [1,7,14,30,60,90] },\n  retail:     { id: 'seq_retail_60d',     days: [1,7,14,30,60] },\n  education:  { id: 'seq_education_60d',  days: [1,7,14,30,60] },\n  other:      { id: 'seq_general_60d',    days: [1,7,14,30,60] }\n};\n\nconst seq = SEQUENCES[lead.industry] || SEQUENCES.other;\nconst now = Date.now();\n\nreturn {\n  json: {\n    leadId: lead.leadId,\n    action: 'drip_enrolled',\n    enrolment: {\n      sequenceId:  seq.id,\n      email:       lead.email,\n      enrolledAt:  new Date(now).toISOString(),\n      tags:        [lead.source, lead.industry, lead.companySizeLabel],\n      touchpoints: seq.days.map(d => ({\n        day:      d,\n        fireAt:   new Date(now + d * 86400000).toISOString(),\n        template: `${seq.id}_d${d}`\n      }))\n    },\n    completedAt: new Date().toISOString()\n  }\n};"
+      }
+    },
+    {
+      "id": "collect-outcomes",
+      "name": "Collect outcomes",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2300, 80],
+      "parameters": {
+        "mode": "append",
+        "options": {}
+      }
+    },
+    {
+      "id": "audit-log",
+      "name": "Audit log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2520, 80],
+      "parameters": {
+        "jsCode": "const item = $input.item.json;\nconst lead = item.leadData || item;\n\nconst row = {\n  ts:       new Date().toISOString(),\n  leadId:   item.leadId     || 'unknown',\n  source:   lead.source     || 'unknown',\n  company:  lead.company    || '',\n  email:    lead.email      || '',\n  score:    lead.score?.total ?? null,\n  category: lead.category   || null,\n  action:   item.action     || 'unknown',\n  warnings: (lead.parseWarnings || []).join(';')\n};\n\nreturn { json: { row, sheetValues: Object.values(row) } };"
+      }
+    },
+    {
+      "id": "form-response",
+      "name": "Form response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2740, -120],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true, leadId: $('Score and categorise').item.json.leadId, category: $('Score and categorise').item.json.category }) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              { "name": "Content-Type", "value": "application/json" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [2300, 400],
+      "parameters": {}
+    },
+    {
+      "id": "pipeline-error",
+      "name": "Pipeline error handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2520, 400],
+      "parameters": {
+        "jsCode": "const err = $input.item.json || {};\nconst errorObj = err.error || err;\n\nreturn {\n  json: {\n    ts:         new Date().toISOString(),\n    errorType:  'pipeline_failure',\n    message:    errorObj.message || 'unknown error',\n    failedNode: err.node?.name || 'unknown',\n    payload:    JSON.stringify(err).slice(0, 500),\n    alert: {\n      channel: 'lead-ops',\n      text:    `Pipeline failure in ${err.node?.name || 'unknown'}: ${errorObj.message || 'unknown error'}`\n    }\n  }\n};"
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          { "node": "Gmail stub", "type": "main", "index": 0 },
+          { "node": "WhatsApp stub", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Form intake": {
+      "main": [[{ "node": "Normalise to lead schema", "type": "main", "index": 0 }]]
+    },
+    "Gmail stub": {
+      "main": [[{ "node": "Normalise to lead schema", "type": "main", "index": 0 }]]
+    },
+    "WhatsApp stub": {
+      "main": [[{ "node": "Normalise to lead schema", "type": "main", "index": 0 }]]
+    },
+    "Normalise to lead schema": {
+      "main": [[{ "node": "Requires contact method", "type": "main", "index": 0 }]]
+    },
+    "Requires contact method": {
+      "main": [
+        [{ "node": "CRM dedup check",   "type": "main", "index": 0 }],
+        [{ "node": "Dead letter queue", "type": "main", "index": 0 }]
+      ]
+    },
+    "CRM dedup check": {
+      "main": [[{ "node": "New lead only", "type": "main", "index": 0 }]]
+    },
+    "New lead only": {
+      "main": [
+        [{ "node": "Score and categorise", "type": "main", "index": 0 }],
+        [{ "node": "Log dup skip",         "type": "main", "index": 0 }]
+      ]
+    },
+    "Score and categorise": {
+      "main": [[{ "node": "Route by score", "type": "main", "index": 0 }]]
+    },
+    "Route by score": {
+      "main": [
+        [{ "node": "Book discovery call",    "type": "main", "index": 0 }],
+        [{ "node": "Send brochure",          "type": "main", "index": 0 }],
+        [{ "node": "Enrol in drip sequence", "type": "main", "index": 0 }]
+      ]
+    },
+    "Book discovery call": {
+      "main": [[{ "node": "Collect outcomes", "type": "main", "index": 0 }]]
+    },
+    "Send brochure": {
+      "main": [[{ "node": "Collect outcomes", "type": "main", "index": 1 }]]
+    },
+    "Enrol in drip sequence": {
+      "main": [[{ "node": "Collect outcomes", "type": "main", "index": 2 }]]
+    },
+    "Collect outcomes": {
+      "main": [[{ "node": "Audit log", "type": "main", "index": 0 }]]
+    },
+    "Audit log": {
+      "main": [[{ "node": "Form response", "type": "main", "index": 0 }]]
+    },
+    "Error Trigger": {
+      "main": [[{ "node": "Pipeline error handler", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["lead-intake", "sales"]
+}
